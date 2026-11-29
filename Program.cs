@@ -8,7 +8,7 @@ using System.Windows.Automation;
 internal static class Program
 {
     private static readonly Regex RequestMarker = new(
-        @"^\[AUTO-ZENSTUDY:(?<report>report:)?(?<id>[0-9]+):(?<token>[a-f0-9]{32})\](?: \[教材:(?<title>[^\[\]\r\n]{1,90})\])?(?: |$)",
+        @"^\[ZEN-MUSE:(?<report>report:)?(?<id>[0-9]+):(?<token>[a-f0-9]{32})\](?: \[教材:(?<title>[^\[\]\r\n]{1,90})\])?(?: |$)",
         RegexOptions.CultureInvariant);
     private static readonly Regex MaterialPath = new(
         @"^/courses/[0-9]+/chapters/[0-9]+/(?<type>evaluation_test|essay_test|evaluation_report|essay_report|report)/(?<id>[0-9]+)/?$",
@@ -30,21 +30,14 @@ internal static class Program
 
     private static readonly HashSet<string> Submitted = new(StringComparer.Ordinal);
     private static readonly Dictionary<string, SendAttempt> SendAttempts = new(StringComparer.Ordinal);
-    private static readonly Dictionary<string, DraftInput> DraftInputs = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, int> WriteAttempts = new(StringComparer.Ordinal);
     private static string previousStatus = "";
     private static string lastTargetToken = "";
-    private static int checkInterval = 900;
 
     private enum Draft { Unknown, Empty, Ours, Legacy, Partial, Other }
     private enum SendMethod { Invoke, Click, Enter }
     private sealed record Prompt(string Current, string[] OlderTexts);
     private sealed record SendAttempt(SendMethod Method, long StartedAt);
-    private sealed class DraftInput
-    {
-        public bool HasWritten { get; set; }
-        public bool Interrupted { get; set; }
-        public int FailedAttempts { get; set; }
-    }
 
     [STAThread]
     public static int Main(string[] args)
@@ -55,11 +48,11 @@ internal static class Program
         using var mutex = new Mutex(true, @"Local\ZenStudyMuseBridge-v1", out var firstInstance);
         if (!firstInstance)
         {
-            Console.WriteLine("auto zenstudy の補助アプリはすでに起動しています。");
+            Console.WriteLine("ZEN × Muse の補助アプリはすでに起動しています。");
             return 1;
         }
 
-        Console.Title = "auto zenstudy 1.0.0";
+        Console.Title = "auto zenstudy 0.9";
         Console.WriteLine("ZEN Studyのタブを選び、Museのサイドパネルを開いたままにしてください。");
         Console.WriteLine("ユーザースクリプト側で「開始」を押すと確認テストとレポートの依頼を待ち受けます。");
         Console.WriteLine("終了するにはこのウィンドウを閉じます。");
@@ -74,13 +67,12 @@ internal static class Program
             {
                 Status("ブラウザーの画面を再確認しています。");
             }
-            Thread.Sleep(checkInterval);
+            Thread.Sleep(900);
         }
     }
 
     private static void CheckBrowser()
     {
-        checkInterval = 900;
         var candidates = Native.VisibleWindows().Where(window =>
         {
             var request = RequestMarker.Match(Native.Title(window));
@@ -97,7 +89,6 @@ internal static class Program
         var id = match.Groups["id"].Value;
         var report = match.Groups["report"].Success;
         var token = match.Groups["token"].Value;
-        checkInterval = 180;
         if (lastTargetToken != token)
         {
             lastTargetToken = token;
@@ -132,27 +123,10 @@ internal static class Program
             Status("Museの実行中の作業が終わるのを待っています。");
             return;
         }
-        if (!DraftInputs.TryGetValue(token, out var input))
-            DraftInputs[token] = input = new DraftInput();
-        if (Native.MouseButtonDown())
-        {
-            if (input.HasWritten) MarkInterrupted(input);
-            return;
-        }
-
-        var draft = ReadDraft(composer.Element, prompt, interrupted: input.Interrupted);
-        if (input.HasWritten && draft != Draft.Ours && !CanUseComposer(window, composer))
-        {
-            MarkInterrupted(input);
-            if (!FocusComposer(window, root, token, url, composer.Element)) return;
-            var updated = FindComposer(root);
-            if (updated is null) return;
-            composer = updated;
-        }
-        draft = ReadVerifiedDraft(window, composer, prompt, allowCopy: input.HasWritten, interrupted: input.Interrupted);
+        var draft = ReadVerifiedDraft(window, composer, prompt, allowCopy: WriteAttempts.ContainsKey(token));
         if (CanPrepare(draft))
         {
-            composer = PrepareComposer(window, root, token, url, composer, prompt, input);
+            composer = PrepareComposer(window, root, token, url, composer, prompt);
             if (composer is null) return;
             draft = ReadVerifiedDraft(window, composer, prompt);
         }
@@ -176,12 +150,12 @@ internal static class Program
     }
 
     private static Composer? PrepareComposer(IntPtr window, AutomationElement root, string token, Uri url,
-        Composer composer, Prompt prompt, DraftInput input)
+        Composer composer, Prompt prompt)
     {
         var control = FindControlTab(composer.Panel, composer.Element);
         if (control is not null && control.TryGetCurrentPattern(InvokePattern.Pattern, out var tabPattern))
         {
-            if (Native.MouseButtonDown() || !StillOnTest(window, root, token, url)) return null;
+            if (!StillOnTest(window, root, token, url)) return null;
             ((InvokePattern)tabPattern).Invoke();
             Thread.Sleep(350);
             if (!StillOnTest(window, root, token, url)) return null;
@@ -190,82 +164,44 @@ internal static class Program
             composer = updated;
         }
 
-        var draft = ReadVerifiedDraft(window, composer, prompt, allowCopy: input.HasWritten, interrupted: input.Interrupted);
+        var alreadyTyped = WriteAttempts.ContainsKey(token);
+        var draft = ReadVerifiedDraft(window, composer, prompt, allowCopy: alreadyTyped);
         if (draft == Draft.Ours) return composer;
         if (!CanPrepare(draft)) return null;
-        if (Native.MouseButtonDown() || !StillOnTest(window, root, token, url)) return null;
+        if (!StillOnTest(window, root, token, url)) return null;
         if (Native.GetForegroundWindow() != window && TrySetValue(composer.Element, prompt.Current))
         {
-            input.HasWritten = true;
             Thread.Sleep(350);
             var written = WaitForDraft(root, prompt, Draft.Ours);
             if (written is not null) return written;
-            if (ReadDraft(composer.Element, prompt, interrupted: input.Interrupted) != draft) return null;
+            if (ReadDraft(composer.Element, prompt) != draft) return null;
         }
 
         if (!FocusComposer(window, root, token, url, composer.Element)) return null;
-        if (ReadVerifiedDraft(window, composer, prompt, allowCopy: input.HasWritten, interrupted: input.Interrupted) != draft
-            || !CanUseComposer(window, composer)) return null;
-        if (input.FailedAttempts >= 3)
+        if (ReadVerifiedDraft(window, composer, prompt, allowCopy: alreadyTyped) != draft
+            || !IsWithin(AutomationElement.FocusedElement, composer.Element)) return null;
+        var attempts = WriteAttempts.GetValueOrDefault(token);
+        if (attempts >= 3)
         {
             Status("入力の確認に3回失敗しました。Museの入力欄を確認してください。");
             return null;
         }
-        var wasInterrupted = input.Interrupted;
+        WriteAttempts[token] = attempts + 1;
         var replace = draft != Draft.Empty;
-        bool CanWrite() => CanUseComposer(window, composer);
-        if (!Native.TryPaste(window, prompt.Current, replace, CanWrite)
-            && !Native.TypeText(window, prompt.Current, replace, CanWrite))
+        if (!Native.TryPaste(window, prompt.Current, replace) && !Native.TypeText(window, prompt.Current, replace))
         {
-            if (!CanWrite()) MarkInterrupted(input);
-            else
-            {
-                input.FailedAttempts++;
-                Status("Museへの入力に失敗しました。入力欄を確認してください。");
-            }
+            Status("Museへの入力に失敗しました。入力欄を確認してください。");
             return null;
         }
-        input.HasWritten = true;
-        var focusLost = false;
-        var ready = WaitForDraft(root, prompt, Draft.Ours, observed =>
-        {
-            focusLost = !CanUseComposer(window, observed);
-            return !focusLost;
-        });
-        if (focusLost)
-        {
-            MarkInterrupted(input);
-            return null;
-        }
+        var ready = WaitForDraft(root, prompt, Draft.Ours);
         if (ready is null)
         {
             var updated = FindComposer(root);
-            if (updated is null || !CanUseComposer(window, updated))
-            {
-                MarkInterrupted(input);
-                return null;
-            }
-            if (ReadVerifiedDraft(window, updated, prompt) == Draft.Ours) ready = updated;
-            else
-            {
-                input.FailedAttempts++;
-                Status("Museに入力しましたが、依頼文の全文を確認できませんでした。");
-            }
+            if (updated is not null && ReadVerifiedDraft(window, updated, prompt) == Draft.Ours) return updated;
+            Status("Museに入力しましたが、依頼文の全文を確認できませんでした。");
         }
-        if (ready is not null && wasInterrupted) Status("Museの入力欄を確認し、依頼の送信を再開します。");
         return ready;
     }
-
-    private static void MarkInterrupted(DraftInput input)
-    {
-        input.Interrupted = input.HasWritten;
-        input.FailedAttempts = 0;
-        Status("入力操作が中断されました。同じ教材の入力欄を確認して再開します。");
-    }
-
-    private static bool CanUseComposer(IntPtr window, Composer composer) =>
-        !Native.MouseButtonDown() && Native.GetForegroundWindow() == window
-        && IsWithin(AutomationElement.FocusedElement, composer.Element);
 
     private static bool TrySetValue(AutomationElement element, string prompt)
     {
@@ -282,16 +218,13 @@ internal static class Program
         }
     }
 
-    private static Composer? WaitForDraft(AutomationElement root, Prompt prompt, Draft expected,
-        Func<Composer, bool>? canRead = null)
+    private static Composer? WaitForDraft(AutomationElement root, Prompt prompt, Draft expected)
     {
         for (var i = 0; i < 4; i++)
         {
             Thread.Sleep(150);
             var composer = FindComposer(root);
-            if (composer is null) continue;
-            if (canRead is not null && !canRead(composer)) return null;
-            if (ReadDraft(composer.Element, prompt) == expected) return composer;
+            if (composer is not null && ReadDraft(composer.Element, prompt) == expected) return composer;
         }
         return null;
     }
@@ -300,9 +233,8 @@ internal static class Program
         Composer composer, Prompt prompt)
     {
         var send = FindSendButton(composer.Panel, composer.Element);
-        if (Native.MouseButtonDown() || !StillOnTest(window, root, token, url)
-            || ReadVerifiedDraft(window, composer, prompt) != Draft.Ours
-            || !StillOnTest(window, root, token, url) || Native.MouseButtonDown()) return;
+        if (!StillOnTest(window, root, token, url) || ReadVerifiedDraft(window, composer, prompt) != Draft.Ours
+            || !StillOnTest(window, root, token, url)) return;
         if (send is not null && send.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern))
         {
             SendAttempts[token] = new(SendMethod.Invoke, Environment.TickCount64);
@@ -315,7 +247,7 @@ internal static class Program
             || ReadVerifiedDraft(window, composer, prompt) != Draft.Ours
             || !IsWithin(AutomationElement.FocusedElement, composer.Element)) return;
         SendAttempts[token] = new(SendMethod.Enter, Environment.TickCount64);
-        if (Native.PressEnter(window, () => CanUseComposer(window, composer))) Status("Museに送信キーを送りました。");
+        if (Native.PressEnter(window)) Status("Museに送信キーを送りました。");
         else
         {
             SendAttempts.Remove(token);
@@ -330,11 +262,11 @@ internal static class Program
         {
             Submitted.Add(token);
             SendAttempts.Remove(token);
-            DraftInputs.Remove(token);
+            WriteAttempts.Remove(token);
             Status("Museに依頼しました。ZEN Study側の結果を待っています。");
             return;
         }
-        if (Native.MouseButtonDown() || Environment.TickCount64 - attempt.StartedAt < 4500) return;
+        if (Environment.TickCount64 - attempt.StartedAt < 4500) return;
         if (attempt.Method != SendMethod.Click && ReadVerifiedDraft(window, composer, prompt) == Draft.Ours
             && FindSendButton(composer.Panel, composer.Element) is not null
             && ClickSend(window, root, token, url, prompt)) return;
@@ -343,7 +275,7 @@ internal static class Program
 
     private static bool ClickSend(IntPtr window, AutomationElement root, string token, Uri url, Prompt prompt)
     {
-        if (Native.MouseButtonDown() || !Native.TryActivate(window) || !StillOnTest(window, root, token, url)) return false;
+        if (!Native.TryActivate(window) || !StillOnTest(window, root, token, url)) return false;
         var composer = FindComposer(root);
         if (composer is null || ReadVerifiedDraft(window, composer, prompt) != Draft.Ours) return false;
         var send = FindSendButton(composer.Panel, composer.Element);
@@ -362,19 +294,18 @@ internal static class Program
     private static bool FocusComposer(IntPtr window, AutomationElement root, string token, Uri url,
         AutomationElement composer)
     {
-        if (Native.MouseButtonDown()) return false;
         if (!Native.TryActivate(window))
         {
             Status("Windowsがブラウザーの前面化を許可しませんでした。対象のブラウザーを選んでください。");
             return false;
         }
-        if (Native.MouseButtonDown() || !StillOnTest(window, root, token, url)) return false;
+        if (!StillOnTest(window, root, token, url)) return false;
         if (!IsWithin(AutomationElement.FocusedElement, composer))
         {
             composer.SetFocus();
             Thread.Sleep(100);
         }
-        return Native.GetForegroundWindow() == window && !Native.MouseButtonDown() && StillOnTest(window, root, token, url)
+        return Native.GetForegroundWindow() == window && StillOnTest(window, root, token, url)
             && IsWithin(AutomationElement.FocusedElement, composer);
     }
 
@@ -544,25 +475,24 @@ internal static class Program
         return null;
     }
 
-    private static Draft ReadDraft(AutomationElement element, Prompt prompt, bool interrupted = false)
+    private static Draft ReadDraft(AutomationElement element, Prompt prompt)
     {
         var values = new List<string>();
         if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var value))
             values.Add(((ValuePattern)value).Current.Value);
         if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
             values.Add(((TextPattern)text).DocumentRange.GetText(4096));
-        return RecognizeDraft(values, element.Current.Name, prompt, interrupted);
+        return RecognizeDraft(values, element.Current.Name, prompt);
     }
 
-    private static Draft ReadVerifiedDraft(IntPtr window, Composer composer, Prompt prompt, bool allowCopy = true,
-        bool interrupted = false)
+    private static Draft ReadVerifiedDraft(IntPtr window, Composer composer, Prompt prompt, bool allowCopy = true)
     {
-        var draft = ReadDraft(composer.Element, prompt, interrupted);
+        var draft = ReadDraft(composer.Element, prompt);
         if (draft is Draft.Ours or Draft.Legacy
             || (!allowCopy && draft != Draft.Partial)
-            || !CanUseComposer(window, composer)) return draft;
-        return Native.TryCopyEditor(window, () => CanUseComposer(window, composer), out var copied)
-            ? RecognizeDraft([copied], composer.Element.Current.Name, prompt, interrupted) : draft;
+            || !IsWithin(AutomationElement.FocusedElement, composer.Element)) return draft;
+        return Native.TryCopyEditor(window, out var copied)
+            ? RecognizeDraft([copied], composer.Element.Current.Name, prompt) : draft;
     }
 
     private static bool CanPrepare(Draft draft) => draft is Draft.Empty or Draft.Legacy or Draft.Partial;
@@ -570,7 +500,7 @@ internal static class Program
     private static bool IsStopTask(string name) =>
         name is "タスクを停止" or "タスクを停止する" or "Stop task" or "Stop the task";
 
-    private static Draft RecognizeDraft(IEnumerable<string> readings, string name, Prompt prompt, bool interrupted = false)
+    private static Draft RecognizeDraft(IEnumerable<string> readings, string name, Prompt prompt)
     {
         var values = readings.ToArray();
         if (values.Length == 0) return Draft.Unknown;
@@ -587,9 +517,7 @@ internal static class Program
             .ToArray();
         if (entered.Length == 0) return Draft.Empty;
         // A long exact prefix can be left by a truncated typing operation.
-        var minimumPrefixLength = interrupted ? 1 : 24;
-        return entered.All(value => value.Key.Length >= minimumPrefixLength
-                && current.StartsWith(value.Key, StringComparison.Ordinal))
+        return entered.All(value => value.Key.Length >= 24 && current.StartsWith(value.Key, StringComparison.Ordinal))
             ? Draft.Partial : Draft.Other;
     }
 
@@ -670,10 +598,10 @@ internal static class Program
         var editor = new Rect(1190, 799, 287, 184);
         var checks = new (string Name, bool Passed)[]
         {
-            ("request marker", RequestMarker.IsMatch("[AUTO-ZENSTUDY:1001:0123456789abcdef0123456789abcdef] test")),
-            ("report request marker", RequestMarker.Match("[AUTO-ZENSTUDY:report:1001:0123456789abcdef0123456789abcdef] report").Groups["report"].Success),
-            ("material title in request", RequestMarker.Match("[AUTO-ZENSTUDY:report:1001:0123456789abcdef0123456789abcdef] [教材:論述式レポート] chapter").Groups["title"].Value == "論述式レポート"),
-            ("reject malformed marker", !RequestMarker.IsMatch("[AUTO-ZENSTUDY:1001:wrong] test")),
+            ("request marker", RequestMarker.IsMatch("[ZEN-MUSE:1001:0123456789abcdef0123456789abcdef] test")),
+            ("report request marker", RequestMarker.Match("[ZEN-MUSE:report:1001:0123456789abcdef0123456789abcdef] report").Groups["report"].Success),
+            ("material title in request", RequestMarker.Match("[ZEN-MUSE:report:1001:0123456789abcdef0123456789abcdef] [教材:論述式レポート] chapter").Groups["title"].Value == "論述式レポート"),
+            ("reject malformed marker", !RequestMarker.IsMatch("[ZEN-MUSE:1001:wrong] test")),
             ("submitted prompt omits URL", !prompt.Current.Contains("://") && !prompt.Current.Contains("nnn.ed.nico")),
             ("prompt binds current tab", prompt.Current.Contains("いま開いているZEN Studyのタブ")
                 && prompt.Current.Contains("同じページを開き直したりしない")),
@@ -694,18 +622,6 @@ internal static class Program
             ("essay quizzes supported", VerifyMaterialUrl(correct.Replace("evaluation_test", "essay_test"), quiz, report: false) is not null),
             ("reply composer recognized", RecognizeDraft(["返信"], "", prompt) == Draft.Empty),
             ("typed prefix is recoverable", RecognizeDraft([prompt.Current[..60]], "", prompt) == Draft.Partial),
-            ("uninterrupted short text is preserved", RecognizeDraft([prompt.Current[..6]], "", prompt) == Draft.Other),
-            ("interrupted input can recover a short prefix",
-                RecognizeDraft([prompt.Current[..6]], "", prompt, interrupted: true) == Draft.Partial),
-            ("interrupted input preserves an unrelated draft",
-                RecognizeDraft(["ユーザーの下書き"], "", prompt, interrupted: true) == Draft.Other),
-            ("interrupted input can send a full draft",
-                RecognizeDraft([prompt.Current], "", prompt, interrupted: true) == Draft.Ours),
-            ("editor guards block text, paste, copy, and send when the editor is unfocused",
-                !Native.TypeText(IntPtr.Zero, "sample", false, () => false)
-                && !Native.TryPaste(IntPtr.Zero, "sample", false, () => false)
-                && !Native.TryCopyEditor(IntPtr.Zero, () => false, out _)
-                && !Native.PressEnter(IntPtr.Zero, () => false)),
             ("user-edited prefix is preserved", RecognizeDraft([prompt.Current[..60] + "追記"], "", prompt) == Draft.Other),
             ("recent work distinguished from send buttons", IsStopTask("タスクを停止") && !IsStopTask("送信")),
             ("report pages cannot use a quiz marker", VerifyMaterialUrl(reportUrl.AbsoluteUri, quiz, report: false) is null),
@@ -832,15 +748,7 @@ internal static class Native
         return text.ToString();
     }
 
-    internal static bool MouseButtonDown() =>
-        GetAsyncKeyState(0x01) < 0 || GetAsyncKeyState(0x02) < 0 || GetAsyncKeyState(0x04) < 0
-        || GetAsyncKeyState(0x05) < 0 || GetAsyncKeyState(0x06) < 0;
-
-    private static bool CanDispatch(IntPtr window, Func<bool> editorReady) =>
-        editorReady() && GetForegroundWindow() == window && !MouseButtonDown()
-        && GetAsyncKeyState(0x10) >= 0 && GetAsyncKeyState(0x11) >= 0 && GetAsyncKeyState(0x12) >= 0;
-
-    internal static bool TypeText(IntPtr window, string text, bool replace, Func<bool> editorReady)
+    internal static bool TypeText(IntPtr window, string text, bool replace)
     {
         var characters = text.SelectMany(character => Key(0, character, 0x0004));
         Input[] selectAll =
@@ -848,19 +756,20 @@ internal static class Native
             KeyboardEvent(0x11, 0, 0), .. Key(0x41, 0, 0), KeyboardEvent(0x11, 0, 0x0002),
         ];
         var input = (replace ? selectAll.Concat(characters) : characters).ToArray();
-        return CanDispatch(window, editorReady)
+        return GetForegroundWindow() == window
+            && GetAsyncKeyState(0x10) >= 0 && GetAsyncKeyState(0x11) >= 0 && GetAsyncKeyState(0x12) >= 0
             && SendInput((uint)input.Length, input, Marshal.SizeOf<Input>()) == input.Length;
     }
 
-    internal static bool TryPaste(IntPtr window, string text, bool replace, Func<bool> editorReady)
+    internal static bool TryPaste(IntPtr window, string text, bool replace)
     {
-        if (!CanDispatch(window, editorReady) || !TryReadPlainClipboard(out var original, out _)) return false;
+        if (GetForegroundWindow() != window || !TryReadPlainClipboard(out var original, out _)) return false;
         uint owned = 0;
         try
         {
             Clipboard.SetText(text, TextDataFormat.UnicodeText);
             owned = GetClipboardSequenceNumber();
-            if (!SendCtrlKeys(window, replace ? [0x41, 0x56] : [0x56], editorReady)) return false;
+            if (!SendCtrlKeys(window, replace ? [0x41, 0x56] : [0x56])) return false;
             Thread.Sleep(250);
             return true;
         }
@@ -874,17 +783,17 @@ internal static class Native
         }
     }
 
-    internal static bool TryCopyEditor(IntPtr window, Func<bool> editorReady, out string text)
+    internal static bool TryCopyEditor(IntPtr window, out string text)
     {
         text = "";
-        if (!CanDispatch(window, editorReady) || !TryReadPlainClipboard(out var original, out var before)
-            || !SendCtrlKeys(window, [0x41, 0x43], editorReady)) return false;
+        if (GetForegroundWindow() != window || !TryReadPlainClipboard(out var original, out var before)
+            || !SendCtrlKeys(window, [0x41, 0x43])) return false;
         uint copied = 0;
         try
         {
             Thread.Sleep(200);
             copied = GetClipboardSequenceNumber();
-            if (!CanDispatch(window, editorReady)) return false;
+            if (GetForegroundWindow() != window) return false;
             text = Clipboard.GetText(TextDataFormat.UnicodeText);
             copied = GetClipboardSequenceNumber();
             return text.Length != 0 && copied != before;
@@ -895,18 +804,12 @@ internal static class Native
         }
         finally
         {
-            try
+            if (GetForegroundWindow() == window)
             {
-                if (CanDispatch(window, editorReady))
-                {
-                    var right = Key(0x27, 0, 0);
-                    SendInput((uint)right.Length, right, Marshal.SizeOf<Input>());
-                }
+                var right = Key(0x27, 0, 0);
+                SendInput((uint)right.Length, right, Marshal.SizeOf<Input>());
             }
-            finally
-            {
-                if (copied != before) RestoreClipboard(original, copied);
-            }
+            if (copied != before) RestoreClipboard(original, copied);
         }
     }
 
@@ -946,18 +849,19 @@ internal static class Native
         }
     }
 
-    private static bool SendCtrlKeys(IntPtr window, ushort[] keys, Func<bool> editorReady)
+    private static bool SendCtrlKeys(IntPtr window, ushort[] keys)
     {
         Input[] input = [KeyboardEvent(0x11, 0, 0), .. keys.SelectMany(key => Key(key, 0, 0)),
             KeyboardEvent(0x11, 0, 0x0002)];
-        return CanDispatch(window, editorReady)
+        return GetForegroundWindow() == window
+            && GetAsyncKeyState(0x10) >= 0 && GetAsyncKeyState(0x11) >= 0 && GetAsyncKeyState(0x12) >= 0
             && SendInput((uint)input.Length, input, Marshal.SizeOf<Input>()) == input.Length;
     }
 
-    internal static bool PressEnter(IntPtr window, Func<bool> editorReady)
+    internal static bool PressEnter(IntPtr window)
     {
         var input = Key(0x0D, 0, 0);
-        return CanDispatch(window, editorReady)
+        return GetForegroundWindow() == window
             && SendInput((uint)input.Length, input, Marshal.SizeOf<Input>()) == input.Length;
     }
 
@@ -965,11 +869,11 @@ internal static class Native
     {
         var target = new ScreenPoint { X = (int)Math.Round(coordinate.X), Y = (int)Math.Round(coordinate.Y) };
         if (GetForegroundWindow() != window || GetAncestor(WindowFromPhysicalPoint(target), 2) != window
-            || MouseButtonDown() || !GetPhysicalCursorPos(out var previous)
+            || GetAsyncKeyState(1) < 0 || !GetPhysicalCursorPos(out var previous)
             || !SetPhysicalCursorPos(target.X, target.Y)) return false;
         try
         {
-            if (GetForegroundWindow() != window || MouseButtonDown() || !GetPhysicalCursorPos(out var current)
+            if (GetForegroundWindow() != window || !GetPhysicalCursorPos(out var current)
                 || current.X != target.X || current.Y != target.Y) return false;
             Input[] input =
             [

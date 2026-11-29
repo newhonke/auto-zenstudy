@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         auto zenstudy
 // @namespace    auto-zenstudy
-// @version      1.0.0
+// @version      0.9
 // @description  同じ章の動画を順に進め、確認テストとレポートをMuseに渡す
 // @match        https://www.nnn.ed.nico/courses/*/chapters/*/*
 // @grant        none
@@ -14,20 +14,20 @@
 
   if (window !== window.top) return;
   const origin = location.origin;
-  const storeKey = 'auto-zenstudy-v1';
+  const storeKey = 'zen-study-muse-v1';
   const listSelector = 'ul[aria-label="必修教材リスト"]';
   const reportListSelector = 'ul[aria-label="レポートリスト"]';
   const assessmentStatusIcon = 'svg[viewBox="0 0 24 24"] path[d*="M12 4.5c-3 0-4.772"]';
   const passedIconColor = /^(?:#0bb776|rgb\(11,\s*183,\s*118\))$/i;
   const receiptPattern = /^(?:(?:(?:この)?レポート\s*(?:を|は|の)?\s*)?(?:提出済み?|提出完了|提出(?:が|を)完了しました|提出しました|提出されました)|(?:採点|添削)(?:待ち|中))(?:です|しました)?(?=$|[\s。(:])/;
   const submitPattern = /^(?:(?:この)?レポート|回答|解答)?(?:を)?\s*提出(?:する|します)?$/;
-  const markerPattern = /^\[AUTO-ZENSTUDY:(?:report:)?\d+:[a-f0-9]{32}\](?: \[教材:[^\[\]\r\n]{1,90}\])?\s*/;
+  const markerPattern = /^\[ZEN-MUSE:(?:report:)?\d+:[a-f0-9]{32}\](?: \[教材:[^\[\]\r\n]{1,90}\])?\s*/;
   const normalize = (text) => (text || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
   const newId = () => crypto.randomUUID().replaceAll('-', '');
 
   const drawerStyle = document.createElement('style');
   drawerStyle.textContent = `
-    html[data-auto-zenstudy-running] [role="dialog"][aria-label="教材モーダル"] >
+    html[data-zen-muse-running] [role="dialog"][aria-label="教材モーダル"] >
       :is(.sc-1cnnv94-1, div:has(> div > [aria-label="閉じる"]):has(
         > div > [aria-label="拡大する"][aria-expanded="false"],
         > div > [aria-label="縮小する"][aria-expanded="true"]
@@ -92,7 +92,7 @@
   }
 
   let state = restore();
-  document.documentElement.toggleAttribute('data-auto-zenstudy-running', !!state);
+  document.documentElement.toggleAttribute('data-zen-muse-running', !!state);
   let status = '停止中';
   let statusNode;
   let toggle;
@@ -104,7 +104,7 @@
   function save() {
     if (state) sessionStorage.setItem(storeKey, JSON.stringify(state));
     else sessionStorage.removeItem(storeKey);
-    document.documentElement.toggleAttribute('data-auto-zenstudy-running', !!state);
+    document.documentElement.toggleAttribute('data-zen-muse-running', !!state);
   }
 
   function update(message) {
@@ -255,7 +255,7 @@
     const type = current.kind === 'report' ? 'report:' : '';
     const label = describe(row).title.replace(/[\[\]\p{Cc}\p{Cf}]/gu, ' ').slice(0, 90)
       .replace(/[\uD800-\uDBFF]$/, '').trim();
-    const prefix = `[AUTO-ZENSTUDY:${type}${current.id}:${state.request.token}]${label ? ` [教材:${label}]` : ''}`;
+    const prefix = `[ZEN-MUSE:${type}${current.id}:${state.request.token}]${label ? ` [教材:${label}]` : ''}`;
     if (document.title !== prefix && !document.title.startsWith(`${prefix} `)) {
       document.title = `${prefix} ${document.title.replace(markerPattern, '')}`;
     }
